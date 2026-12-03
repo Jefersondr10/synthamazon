@@ -6,34 +6,35 @@ import { readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { SnapshotStore } from '../storage.mjs';
 import { normalizeOrders, normalizeTransactions, normalizeInventory } from './normalize.mjs';
-import { ensureReturnSchema, returnsView, latestTrackingIndex, mergeTrackingPackages, hasReturnedOrder } from './returns.mjs';
+import { returnsView, latestTrackingIndex, mergeTrackingPackages, hasReturnedOrder } from './returns.mjs';
 import { saveReturnedManagement, validateReturnedAction, syncReturnedSafeTGranted } from './returned-management.mjs';
 import { readMonitorStatus } from './monitor-status.mjs';
 import { decorateOrderStatus } from './order-status.mjs';
-import { ensureFinancialCaseSchema, buildFinancialCases, getFinancialCase, saveFinancialCaseReview, saveFinancialCaseReviews, reimbursementIndex, refundEventCount } from './financial-cases.mjs';
-import { ensureCustomerReturnSchema, customerReturnsView } from './customer-returns.mjs';
+import { buildFinancialCases, getFinancialCase, saveFinancialCaseReview, saveFinancialCaseReviews, reimbursementIndex, refundEventCount } from './financial-cases.mjs';
+import { customerReturnsView } from './customer-returns.mjs';
 import { platformExpenses } from './platform-expenses.mjs';
 import { salesRevenue } from './sales-revenue.mjs';
 import { ProductCostReader, inventoryCost, inventoryCostSummary, orderCost } from './product-costs.mjs';
-import { ensureProductCostSchema, readOrderCosts } from './order-cost-ledger.mjs';
+import { readOrderCosts } from './order-cost-ledger.mjs';
 import { productCostLink, saveProductCostLink, productCostGroup, saveProductCostGroup } from './product-cost-links.mjs';
 import { productSkuList } from './product-sku-list.mjs';
-import { ensureReviewStatusSchema, reviewStatusSettings, saveReviewStatus, availableReviewStatuses, statusDefinition } from './review-statuses.mjs';
-import { ensureLocalReviewSchema, getLocalReview as readLocalReview, getLocalReviewHistory, saveLocalReview as writeLocalReview } from './local-reviews.mjs';
+import { reviewStatusSettings, saveReviewStatus, availableReviewStatuses, statusDefinition } from './review-statuses.mjs';
+import { getLocalReview as readLocalReview, getLocalReviewHistory, saveLocalReview as writeLocalReview } from './local-reviews.mjs';
 import { projectLocalReviews, localReviewOptions } from './review-projection.mjs';
 import { linkRefundReturns } from './refund-return-links.mjs';
 import { buildSafeTCases } from './safe-t-cases.mjs';
 import { validateTargetedOrderRun } from '../order-enrichment.mjs';
-import { ensureRefundManagementSchema, syncRefundManagement, refundManagementView, refundManagementDetail } from './refund-management.mjs';
+import { syncRefundManagement, refundManagementView, refundManagementDetail } from './refund-management.mjs';
 import { mutateRefundManagement, validateManagementAction } from './refund-management-actions.mjs';
 import { orderFinancialEligibility, transactionFinancialEligibility } from './financial-eligibility.mjs';
 import { validateRefundHistoryRun, refundHistoryRecords } from '../refund-history-enrichment.mjs';
-import { ensureAccountBalanceSchema, accountBalanceView } from './account-balances.mjs';
+import { accountBalanceView } from './account-balances.mjs';
 import { inventoryForecast } from './inventory-forecast.mjs';
 import { inventoryQuantities } from '../../public/inventory-quantities.js';
 import { productSales } from './product-sales.mjs';
+import { runMigrations, ensureModuleSchemas } from './migrations.mjs';
 import { productPanel, panelRange } from './product-panel.mjs';
-import { ensureSalesAlertSchema, syncSalesAlerts, salesAlertsView, saveSalesAlert } from './sales-alerts.mjs';
+import { syncSalesAlerts, salesAlertsView, saveSalesAlert } from './sales-alerts.mjs';
 
 const SAFE_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -248,53 +249,10 @@ export class Repository {
     if (databasePath !== ':memory:') mkdirSync(path.dirname(path.resolve(databasePath)), { recursive: true });
     this.db = new DatabaseSync(databasePath);
     this.db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;');
-    const version = this.db.prepare('PRAGMA user_version').get().user_version;
-    if (version > 1) { this.db.close(); throw new Error('Database version is newer than this application.'); }
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS stores (
-        store_id TEXT PRIMARY KEY, name TEXT NOT NULL, marketplace_id TEXT
-      );
-      CREATE TABLE IF NOT EXISTS runs (
-        store_id TEXT NOT NULL, run_id TEXT NOT NULL, manifest_hash TEXT NOT NULL,
-        started_at TEXT, finished_at TEXT, status TEXT NOT NULL,
-        PRIMARY KEY (store_id, run_id), FOREIGN KEY (store_id) REFERENCES stores(store_id)
-      );
-      CREATE TABLE IF NOT EXISTS coverage (
-        store_id TEXT NOT NULL, run_id TEXT NOT NULL, source TEXT NOT NULL,
-        status TEXT NOT NULL, date_basis TEXT, from_at TEXT, to_at TEXT,
-        observed_at TEXT NOT NULL, records_observed INTEGER NOT NULL, pages_count INTEGER NOT NULL,
-        PRIMARY KEY (store_id, run_id, source), FOREIGN KEY (store_id, run_id) REFERENCES runs(store_id, run_id)
-      );
-      CREATE TABLE IF NOT EXISTS entities (
-        store_id TEXT NOT NULL, source TEXT NOT NULL, source_id TEXT NOT NULL,
-        observed_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, version_hash TEXT NOT NULL,
-        status TEXT, active INTEGER NOT NULL DEFAULT 1, payload_json TEXT NOT NULL,
-        PRIMARY KEY (store_id, source, source_id), FOREIGN KEY (store_id) REFERENCES stores(store_id)
-      );
-      CREATE TABLE IF NOT EXISTS observations (
-        store_id TEXT NOT NULL, source TEXT NOT NULL, source_id TEXT NOT NULL, run_id TEXT NOT NULL,
-        observed_at TEXT NOT NULL, page_hash TEXT NOT NULL, version_hash TEXT NOT NULL, payload_json TEXT NOT NULL,
-        PRIMARY KEY (store_id, source, source_id, run_id, version_hash),
-        FOREIGN KEY (store_id, run_id) REFERENCES runs(store_id, run_id)
-      );
-      CREATE TABLE IF NOT EXISTS source_state (
-        store_id TEXT NOT NULL, source TEXT NOT NULL, last_complete_at TEXT NOT NULL,
-        PRIMARY KEY (store_id, source), FOREIGN KEY (store_id) REFERENCES stores(store_id)
-      );
-      CREATE INDEX IF NOT EXISTS idx_entities_source ON entities(store_id, source, active);
-      CREATE INDEX IF NOT EXISTS idx_coverage_observed ON coverage(store_id, observed_at);
-      PRAGMA user_version=1;
-    `);
+    try { runMigrations(this.db); }
+    catch (error) { this.db.close(); throw error; }
     for (const store of stores) this.registerStore(store);
-    ensureReturnSchema(this.db);
-    ensureFinancialCaseSchema(this.db);
-    ensureCustomerReturnSchema(this.db);
-    ensureReviewStatusSchema(this.db);
-    ensureLocalReviewSchema(this.db);
-    ensureRefundManagementSchema(this.db);
-    ensureAccountBalanceSchema(this.db);
-    ensureSalesAlertSchema(this.db);
-    ensureProductCostSchema(this.db);
+    ensureModuleSchemas(this.db);
     this.productCosts = new ProductCostReader(this.rootDir, this.db);
   }
 

@@ -37,6 +37,12 @@ Antes de publicar, preserve uma versão anterior da imagem e confira quais servi
 
 O upstream do login é `http://synthamazon-backend:3000/`. O aplicativo valida a identidade recebida do proxy junto com o segredo privado, Host, HTTPS e, nas gravações, Origin e CSRF. Preserve esse contrato. A rede confiável do proxy deve corresponder à rede real do gateway.
 
+## Migrações do banco
+
+O esquema do SQLite evolui por migrações numeradas em `src/domain/migrations.mjs`. A versão aplicada fica em `PRAGMA user_version`, e cada passo também é anotado na tabela `schema_migrations`. Ao abrir o banco, o `Repository` aplica as migrações pendentes em ordem, cada uma numa transação própria, então um erro não deixa o banco pela metade. Bancos de produção criados antes desse padrão (versão 1) sobem sozinhos para a versão atual sem perder dados.
+
+Para mudar o esquema, acrescente uma migração ao fim da lista com o próximo número. Nunca altere uma migração já publicada. Faça um backup antes de publicar uma versão com migração nova: depois que o banco sobe de versão, uma imagem anterior se recusa a abri-lo ("Database version is newer than this application"), e voltar exige restaurar a cópia.
+
 ## Backups e restauração
 
 `deploy/backup.py` e os arquivos `synthamazon-backup.service` e `.timer` fazem parte da rotina de cópias consistentes do SQLite. Os dados e as credenciais precisam ser preservados separadamente do código. Uma cópia mantida apenas na mesma VPS não protege contra a perda completa do servidor.
