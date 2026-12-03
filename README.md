@@ -47,6 +47,7 @@ A VPS executa aplicação, login Google e coletor em serviços separados. Veja [
 | Diretório | Conteúdo |
 | --- | --- |
 | `public/` | Interface, estilos e módulos das telas |
+| `public/app/` | Partes do painel principal, carregadas em ordem por `index.html` antes de `app.js` |
 | `src/` | Servidor, coletores, persistência e regras de negócio |
 | `config/` | Configurações não secretas das lojas |
 | `deploy/` | Docker, serviços, backups e integração de custos |
