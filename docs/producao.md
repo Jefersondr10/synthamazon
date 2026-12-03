@@ -45,6 +45,32 @@ A rotina fixa uma transação de leitura WAL durante a cópia, permitindo novas 
 
 Para restaurar o SQLite, pare todos os escritores, preserve uma cópia consistente do estado atual, valide `PRAGMA integrity_check` na cópia escolhida e só então substitua a base. Trate WAL/SHM com os escritores parados e confira permissões antes de reiniciar. Não restaure uma base antiga sobre anotações recentes sem reconciliação.
 
+## Alertas do coletor
+
+`deploy/collector-alerts.py`, com `synthamazon-collector-alerts.service` e `.timer`, verifica o coletor a cada cinco minutos e avisa por Telegram, e-mail ou ambos. Roda no host, fora do Docker, porque o serviço `app` não tem saída para a internet. Lê apenas `data/<loja>/monitor-status.json` e o estado do contêiner `synthamazon-collector-1`, nunca o banco.
+
+O aviso sai quando:
+
+- o contêiner do coletor não existe, está parado ou reinicia em ciclo;
+- uma loja fica 120 minutos sem coleta concluída;
+- uma loja tem duas rodadas seguidas com erro (uma falha isolada é tolerada, porque o coletor tenta de novo);
+- uma rodada fica mais de 4 horas em andamento.
+
+Cada problema gera um aviso quando aparece, um lembrete a cada 6 horas enquanto continuar e um aviso de resolvido. Se o envio falhar, a mensagem é reenviada na verificação seguinte. Os limites podem ser ajustados no arquivo de configuração.
+
+Instalação:
+
+```sh
+cp deploy/collector-alerts.env.example secrets/collector-alerts.env
+chmod 600 secrets/collector-alerts.env   # preencha o token do bot e o chat_id, ou o SMTP
+cp deploy/synthamazon-collector-alerts.service deploy/synthamazon-collector-alerts.timer /etc/systemd/system/
+systemctl daemon-reload
+set -a; . secrets/collector-alerts.env; set +a; python3 deploy/collector-alerts.py --test
+systemctl enable --now synthamazon-collector-alerts.timer
+```
+
+O `--test` envia uma mensagem de teste por todos os canais configurados. Para pausar os avisos durante uma manutenção planejada do coletor, use `systemctl stop synthamazon-collector-alerts.timer` e reative ao final. O estado dos avisos fica em `/var/lib/synthamazon-collector-alerts/`. Testes: `python3 -m unittest discover -s test -p collector_alerts_test.py`.
+
 ## Integração de custos
 
 Os arquivos `export-erp-costs.py`, `erp-cost-history.sql` e `synthamazon-erp-costs.*` mantêm a integração com o ERP. O exportador confere empresa e lojas autorizadas antes de gerar um snapshot mínimo e atômico. Os vínculos explícitos do ERP são preservados e os custos já registrados nas vendas não são recalculados quando o custo atual muda.

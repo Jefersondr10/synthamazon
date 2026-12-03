@@ -1,0 +1,23 @@
+[Unit]
+Description=SynthAmazon: alerta por Telegram/e-mail quando o coletor Amazon para ou falha
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/docker/synthamazon/secrets/collector-alerts.env
+ExecStart=/usr/bin/python3 /docker/synthamazon/deploy/collector-alerts.py
+StateDirectory=synthamazon-collector-alerts
+StateDirectoryMode=0700
+UMask=0077
+Nice=10
+TimeoutStartSec=120
+MemoryMax=128M
+CPUQuota=20%
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
