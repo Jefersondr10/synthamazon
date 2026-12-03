@@ -1,11 +1,8 @@
 import { parseStoreSelection, canonicalStoreSelection, storeArgs } from './store-filter.mjs';
 import { DatabaseSync } from 'node:sqlite';
-import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
-import { SnapshotStore } from '../storage.mjs';
-import { normalizeOrders, normalizeTransactions, normalizeInventory } from './normalize.mjs';
 import { ensureReturnSchema, returnsView, latestTrackingIndex, mergeTrackingPackages, hasReturnedOrder } from './returns.mjs';
 import { saveReturnedManagement, validateReturnedAction, syncReturnedSafeTGranted } from './returned-management.mjs';
 import { readMonitorStatus } from './monitor-status.mjs';
@@ -14,8 +11,8 @@ import { ensureFinancialCaseSchema, buildFinancialCases, getFinancialCase, saveF
 import { ensureCustomerReturnSchema, customerReturnsView } from './customer-returns.mjs';
 import { platformExpenses } from './platform-expenses.mjs';
 import { salesRevenue } from './sales-revenue.mjs';
-import { ProductCostReader, inventoryCost, inventoryCostSummary, orderCost } from './product-costs.mjs';
-import { ensureProductCostSchema, readOrderCosts } from './order-cost-ledger.mjs';
+import { ProductCostReader, inventoryCost, inventoryCostSummary } from './product-costs.mjs';
+import { ensureProductCostSchema } from './order-cost-ledger.mjs';
 import { productCostLink, saveProductCostLink, productCostGroup, saveProductCostGroup } from './product-cost-links.mjs';
 import { productSkuList } from './product-sku-list.mjs';
 import { ensureReviewStatusSchema, reviewStatusSettings, saveReviewStatus, availableReviewStatuses, statusDefinition } from './review-statuses.mjs';
@@ -23,209 +20,16 @@ import { ensureLocalReviewSchema, getLocalReview as readLocalReview, getLocalRev
 import { projectLocalReviews, localReviewOptions } from './review-projection.mjs';
 import { linkRefundReturns } from './refund-return-links.mjs';
 import { buildSafeTCases } from './safe-t-cases.mjs';
-import { validateTargetedOrderRun } from '../order-enrichment.mjs';
 import { ensureRefundManagementSchema, syncRefundManagement, refundManagementView, refundManagementDetail } from './refund-management.mjs';
 import { mutateRefundManagement, validateManagementAction } from './refund-management-actions.mjs';
 import { orderFinancialEligibility, transactionFinancialEligibility } from './financial-eligibility.mjs';
-import { validateRefundHistoryRun, refundHistoryRecords } from '../refund-history-enrichment.mjs';
 import { ensureAccountBalanceSchema, accountBalanceView } from './account-balances.mjs';
-import { inventoryForecast } from './inventory-forecast.mjs';
-import { inventoryQuantities } from '../../public/inventory-quantities.js';
 import { productSales } from './product-sales.mjs';
 import { productPanel, panelRange } from './product-panel.mjs';
 import { ensureSalesAlertSchema, syncSalesAlerts, salesAlertsView, saveSalesAlert } from './sales-alerts.mjs';
-
-const SAFE_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const NORMALIZERS = { orders: normalizeOrders, transactions: normalizeTransactions, 'fba-inventory': normalizeInventory };
-const iso = value => Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null;
-const hash = value => createHash('sha256').update(value).digest('hex');
-const money = value => typeof value === 'string' && /^-?\d+$/.test(value) ? BigInt(value) : null;
-const searchText = value => String(value ?? '').replace(/\s+/gu, ' ').trim().toLocaleLowerCase('pt-BR');
-
-function withProductCost(order, catalogue, db) {
-  const { costTransactions = [], ...financial } = order.financial;
-  const projected = { ...order, financial: { ...financial, saleRevenue: salesRevenue([order], effectiveTransactions(costTransactions).items) } };
-  return { ...projected, cost: orderCost(projected, catalogue, readOrderCosts(db,order.storeId,order.orderId)) };
-}
-
-function requireStoreId(storeId) {
-  if (typeof storeId !== 'string' || !SAFE_ID.test(storeId)) throw new TypeError('Invalid storeId.');
-}
-
-function entityId(source, item) {
-  if (source === 'orders' && item.orderId) return item.orderId;
-  if (source === 'transactions' && item.transactionId) return item.transactionId;
-  if (source === 'fba-inventory' && (item.sellerSku || item.asin)) {
-    return JSON.stringify([item.sellerSku ? 'sku' : 'asin', item.sellerSku ?? item.asin, item.fnSku ?? null, item.condition ?? null]);
-  }
-  throw new Error('Normalized record has no stable identifier.');
-}
-
-function recordHash(item) {
-  const { observedAt, warnings, ...content } = item;
-  return hash(JSON.stringify(content));
-}
-
-function boundary(value, end = false) {
-  if (!value) return null;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-    const parsed = new Date(`${value}T00:00:00-03:00`);
-    if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== value) throw new TypeError('Invalid date filter.');
-    return new Date(parsed.getTime() + (end ? 86_400_000 : 0)).toISOString();
-  }
-  const parsed = iso(value);
-  if (!parsed) throw new TypeError('Invalid date filter.');
-  return parsed;
-}
-
-function inPeriod(value, filters) {
-  const from = boundary(filters.from);
-  const to = boundary(filters.to, true);
-  if (from && to && from >= to) throw new TypeError('Invalid date range.');
-  if (!from && !to) return true;
-  const timestamp = iso(value);
-  return Boolean(timestamp && (!from || timestamp >= from) && (!to || timestamp < to));
-}
-
-function orderStatusFilter(value) {
-  if (value === undefined) return null;
-  const invalid = () => Object.assign(new TypeError('Invalid order status filter.'), { code: 'INVALID_PARAMETERS' });
-  if (typeof value !== 'string' || value.length > 2549) throw invalid();
-  const values = value.split(',');
-  if (values.length > 50 || values.some(code => !/^[A-Za-z_]{1,50}$/.test(code))) throw invalid();
-  const selected = new Set(values.map(code => code.toUpperCase()));
-  if (selected.size !== values.length || selected.has('ALL') && selected.size !== 1) throw invalid();
-  return selected.has('ALL') ? null : selected;
-}
-
-function matchesOrder(order, filters, statuses) {
-  const mode = String(filters.mode ?? 'all').toUpperCase();
-  if (mode !== 'ALL' && String(order.fulfillmentMode ?? 'unknown').toUpperCase() !== mode) return false;
-  if (statuses && !statuses.has(String(order.displayStatus?.code ?? order.status ?? 'unknown').toUpperCase())) return false;
-  const query = searchText(filters.query);
-  const searchable = searchText([order.orderId, ...(order.items ?? []).flatMap(item => [item.sku, item.asin, item.title]), ...(order.packages ?? []).map(item => item.trackingNumber)]
-    .filter(Boolean).join(' '));
-  return (!query || searchable.includes(query)) && inPeriod(order.createdAt, filters);
-}
-
-const isReleased = transaction => ['RELEASED', 'DEFERRED_RELEASED'].includes(String(transaction.status ?? '').toUpperCase());
-const txKey = transaction => `${transaction.storeId}\u0000${transaction.transactionId}`;
-
-function effectiveTransactions(transactions) {
-  const byId = new Map(transactions.map(transaction => [txKey(transaction), transaction]));
-  const superseded = new Set();
-  for (const transaction of transactions) {
-    if (isReleased(transaction)) {
-      for (const id of transaction.deferredTransactionIds ?? []) {
-        const deferred = byId.get(`${transaction.storeId}\u0000${id}`);
-        if (deferred && ['DEFERRED', 'DEFERRED_RELEASED'].includes(deferred.status)) superseded.add(txKey(deferred));
-      }
-    }
-    if (['DEFERRED', 'DEFERRED_RELEASED'].includes(transaction.status)) {
-      for (const id of transaction.releaseTransactionIds ?? []) {
-        const released = byId.get(`${transaction.storeId}\u0000${id}`);
-        if (released && isReleased(released)) superseded.add(txKey(transaction));
-      }
-    }
-  }
-  return { items: transactions.filter(transaction => !superseded.has(txKey(transaction))), superseded };
-}
-
-function financeTotals(transactions) {
-  const effective = effectiveTransactions(transactions);
-  const currencies = new Map();
-  let missingMoneyCount = 0;
-  for (const transaction of effective.items) {
-    const amount = money(transaction.totalCents);
-    if (amount === null || !transaction.currency) { missingMoneyCount++; continue; }
-    const currency = transaction.currency;
-    const row = currencies.get(currency) ?? {
-      currency, netCents: 0n, releasedCents: 0n, deferredCents: 0n, otherCents: 0n,
-      shipmentCents: 0n, refundCents: 0n, otherChargesCents: 0n, transferCents: 0n,
-      serviceFeeCents: 0n, adjustmentCents: 0n, transactionCount: 0,
-    };
-    const type = String(transaction.type ?? '').toLowerCase();
-    if (type === 'transfer') row.transferCents += amount;
-    else {
-      row.netCents += amount;
-      const status = String(transaction.status ?? '').toUpperCase();
-      if (isReleased(transaction)) row.releasedCents += amount;
-      else if (status === 'DEFERRED') row.deferredCents += amount;
-      else row.otherCents += amount;
-      if (transaction.countsAsSales === true) row.shipmentCents += amount;
-      else if (type === 'refund') row.refundCents += amount;
-      else if (type === 'servicefee') row.serviceFeeCents += amount;
-      else row.adjustmentCents += amount;
-      if (type !== 'refund' && !transaction.countsAsSales && amount < 0n) row.otherChargesCents += amount;
-    }
-    row.transactionCount++;
-    currencies.set(currency, row);
-  }
-  return {
-    byCurrency: [...currencies.values()].map(row => Object.fromEntries(Object.entries(row).map(([key, value]) => [key, typeof value === 'bigint' ? value.toString() : value]))),
-    transactionCount: transactions.length, effectiveTransactionCount: effective.items.length,
-    supersededDeferredCount: effective.superseded.size, missingMoneyCount,
-    cashReceivedCents: null, costCents: null, profitCents: null,
-    costStatus: 'not-connected', reconciliationStatus: 'not-reconciled',
-  };
-}
-
-function financeSeries(transactions) {
-  const daily = new Map();
-  const types = new Map();
-  for (const transaction of effectiveTransactions(transactions).items) {
-    const amount = money(transaction.totalCents);
-    if (amount === null || !transaction.currency) continue;
-    const type = transaction.type ?? 'Unknown';
-    const typeKey = `${transaction.currency}\u0000${type}`;
-    const typeRow = types.get(typeKey) ?? { type, currency: transaction.currency, totalCents: 0n, count: 0 };
-    typeRow.totalCents += amount; typeRow.count++; types.set(typeKey, typeRow);
-    if (!transaction.postedAt || type.toLowerCase() === 'transfer') continue;
-    const date = new Date(Date.parse(transaction.postedAt) - 3 * 3600000).toISOString().slice(0, 10);
-    const key = `${date}\u0000${transaction.currency}`;
-    const row = daily.get(key) ?? { date, currency: transaction.currency, netCents: 0n, shipmentCents: 0n, refundCents: 0n, serviceFeeCents: 0n };
-    row.netCents += amount;
-    if (transaction.countsAsSales) row.shipmentCents += amount;
-    else if (type.toLowerCase() === 'refund') row.refundCents += amount;
-    else if (type.toLowerCase() === 'servicefee') row.serviceFeeCents += amount;
-    daily.set(key, row);
-  }
-  const serialize = row => Object.fromEntries(Object.entries(row).map(([key, value]) => [key, typeof value === 'bigint' ? value.toString() : value]));
-  return { daily: [...daily.values()].sort((a, b) => a.date.localeCompare(b.date) || a.currency.localeCompare(b.currency)).map(serialize), byType: [...types.values()].map(serialize) };
-}
-
-function inventorySummary(items) {
-  const fields = {
-    totalQuantity: item => item.totalQuantity,
-    usableQuantity: item => inventoryQuantities(item).usableQuantity,
-    internalMovementQuantity: item => inventoryQuantities(item).internalMovement,
-    fulfillableQuantity: item => item.inventoryDetails?.fulfillableQuantity,
-    reservedQuantity: item => item.inventoryDetails?.reservedQuantity?.totalReservedQuantity,
-    unfulfillableQuantity: item => item.inventoryDetails?.unfulfillableQuantity?.totalUnfulfillableQuantity,
-    researchingQuantity: item => item.inventoryDetails?.researchingQuantity?.totalResearchingQuantity,
-    inboundQuantity: item => {
-      const values = ['inboundWorkingQuantity', 'inboundShippedQuantity', 'inboundReceivingQuantity'].map(key => item.inventoryDetails?.[key]);
-      return values.every(Number.isSafeInteger) && Number.isSafeInteger(values.reduce((sum, value) => sum + value, 0)) ? values.reduce((sum, value) => sum + value, 0) : null;
-    },
-  };
-  const summary = { unknownQuantities: 0, unknownByField: {} };
-  for (const [key, getter] of Object.entries(fields)) {
-    const values = items.map(getter);
-    const unknown = values.filter(value => !Number.isSafeInteger(value)).length;
-    summary.unknownByField[key] = unknown;
-    summary.unknownQuantities += unknown;
-    const sum = values.filter(Number.isSafeInteger).reduce((total, value) => total + BigInt(value), 0n);
-    summary[key] = unknown || sum > BigInt(Number.MAX_SAFE_INTEGER) ? null : Number(sum);
-  }
-  return summary;
-}
-
-function pageItems(items, filters) {
-  const offset = Math.max(0, Number.isSafeInteger(Number(filters.offset)) ? Number(filters.offset) : 0);
-  const limit = Math.max(1, Math.min(500, Number.isSafeInteger(Number(filters.limit)) && Number(filters.limit) > 0 ? Number(filters.limit) : 100));
-  return { items: items.slice(offset, offset + limit), total: items.length, offset, limit, hasMore: offset + limit < items.length };
-}
+import { SAFE_ID, UUID, NORMALIZERS, money, searchText, withProductCost, requireStoreId, entityId, inPeriod, orderStatusFilter, matchesOrder, isReleased, txKey, effectiveTransactions, financeTotals, financeSeries, inventorySummary, pageItems } from './repository-helpers.mjs';
+import { importRun, observeRecord } from './repository-import.mjs';
+import { inventorySnapshot } from './repository-inventory.mjs';
 
 /** Local read model. Raw API pages remain the immutable source of evidence. */
 export class Repository {
@@ -344,147 +148,9 @@ export class Repository {
     return result;
   }
 
-  async importRun(manifest) {
-    if (!manifest || !UUID.test(manifest.id ?? '') || !Array.isArray(manifest.sources)) throw new TypeError('Invalid run manifest.');
-    requireStoreId(manifest.storeId);
-    const targetedRefunds = validateRefundHistoryRun(manifest);
-    const targetedOrders = targetedRefunds ? false : validateTargetedOrderRun(manifest);
-    const manifestHash = hash(JSON.stringify(manifest));
-    const previousRun = this.db.prepare('SELECT manifest_hash FROM runs WHERE store_id=? AND run_id=?').get(manifest.storeId, manifest.id);
-    if (previousRun) {
-      if (previousRun.manifest_hash !== manifestHash) throw new Error('Run manifest changed after import.');
-      return { imported: false, runId: manifest.id };
-    }
-    const snapshotStore = new SnapshotStore({ rootDir: this.rootDir, storeId: manifest.storeId });
-    const staged = [];
-    const seenSources = new Set();
-    for (const source of manifest.sources) {
-      if (!Object.hasOwn(NORMALIZERS, source.source) || seenSources.has(source.source) || !Array.isArray(source.pages)) throw new TypeError('Invalid run source.');
-      if (!targetedOrders && source.operation === 'getOrder') throw new TypeError('Missing targeted import marker.');
-      seenSources.add(source.source);
-      const partitionedOrders = source.source === 'orders' && source.requestedFulfilledBy !== undefined;
-      if (partitionedOrders && (!Array.isArray(source.requestedFulfilledBy)
-        || source.requestedFulfilledBy.length !== 2
-        || !['AMAZON', 'MERCHANT'].every(value => source.requestedFulfilledBy.includes(value)))) {
-        throw new TypeError('Invalid order fulfillment partitions.');
-      }
-      const cancellationQueries = source.requestedFulfillmentStatuses !== undefined;
-      if (cancellationQueries && (!partitionedOrders || !Array.isArray(source.requestedFulfillmentStatuses)
-        || source.requestedFulfillmentStatuses.length !== 1 || source.requestedFulfillmentStatuses[0] !== 'CANCELLED')) {
-        throw new TypeError('Invalid cancellation query provenance.');
-      }
-      const observedAt = iso(source.finishedAt) ?? iso(manifest.finishedAt) ?? iso(source.startedAt) ?? iso(manifest.startedAt);
-      if (!observedAt) throw new TypeError('Run has no valid observation timestamp.');
-      const records = [];
-      const partitionLastPages = new Map();
-      for (const page of source.pages) {
-        const pageObservedAt = iso(page.observedAt) ?? observedAt;
-        let fulfilledByQuery;
-        let fulfillmentStatusesQuery;
-        if (partitionedOrders) {
-          const filters = page.requestFilters;
-          if (!filters || Object.keys(filters).some(key => !['fulfilledBy', 'fulfillmentStatuses'].includes(key)) || !Array.isArray(filters.fulfilledBy)
-            || filters.fulfilledBy.length !== 1 || !['AMAZON', 'MERCHANT'].includes(filters.fulfilledBy[0])) {
-            throw new TypeError('Missing order query provenance.');
-          }
-          fulfilledByQuery = filters.fulfilledBy;
-          if (filters.fulfillmentStatuses !== undefined) {
-            if (!cancellationQueries || !Array.isArray(filters.fulfillmentStatuses) || filters.fulfillmentStatuses.length !== 1 || filters.fulfillmentStatuses[0] !== 'CANCELLED') {
-              throw new TypeError('Invalid cancellation page provenance.');
-            }
-            fulfillmentStatusesQuery = filters.fulfillmentStatuses;
-          }
-          partitionLastPages.set(`${fulfilledByQuery[0]}:${fulfillmentStatusesQuery ? 'CANCELLED' : 'BASE'}`, page.hasNextPage);
-        } else if (page.requestFilters !== undefined) {
-          throw new TypeError('Unexpected query provenance.');
-        }
-        const rawBody = await snapshotStore.readPage({ source: source.source, hash: page.hash });
-        let normalized = NORMALIZERS[source.source](rawBody, { storeId: manifest.storeId, observedAt: pageObservedAt,
-          ...(targetedOrders ? { envelope: 'individual', expectedOrderId: page.requestedOrderId } : {}),
-          ...(fulfilledByQuery ? { fulfilledByQuery } : {}), ...(fulfillmentStatusesQuery ? { fulfillmentStatusesQuery } : {}) });
-        if (targetedOrders && (normalized.length !== 1 || normalized[0].marketplaceId
-          && normalized[0].marketplaceId !== manifest.marketplaceId)) throw new TypeError('Targeted order identity mismatch.');
-        if (targetedRefunds) {
-          if (normalized.length !== page.records) throw new TypeError('Targeted transaction count mismatch.');
-          normalized = refundHistoryRecords(normalized, manifest.importMode);
-          if (normalized.some(item => item.orderIds.length !== 1 || item.orderIds[0] !== source.requestedOrderId
-            || item.marketplaceId && item.marketplaceId !== manifest.marketplaceId)) throw new TypeError('Targeted refund identity mismatch.');
-        }
-        for (const item of normalized) {
-          if (item.storeId !== manifest.storeId) throw new Error('Normalized store mismatch.');
-          records.push({ item, id: entityId(source.source, item), pageHash: page.hash, observedAt: pageObservedAt, versionHash: recordHash(item) });
-        }
-      }
-      const expectedPartitions = ['AMAZON', 'MERCHANT'].flatMap(value => [`${value}:BASE`, ...(cancellationQueries ? [`${value}:CANCELLED`] : [])]);
-      const allPartitionsComplete = !partitionedOrders || expectedPartitions.every(value => partitionLastPages.has(value) && partitionLastPages.get(value) === false);
-      const complete = !targetedOrders && !targetedRefunds && source.status === 'api-pages-complete' && source.pages.length > 0 && source.pages.at(-1).hasNextPage === false && allPartitionsComplete;
-      staged.push({ source, records, observedAt, complete });
-    }
-    let insertedOrders = 0, skippedExistingOrders = 0;
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      if (!this.db.prepare('SELECT 1 FROM stores WHERE store_id=?').get(manifest.storeId)) this.registerStore({ storeId: manifest.storeId, marketplaceId: manifest.marketplaceId });
-      this.db.prepare('INSERT INTO runs VALUES(?,?,?,?,?,?)').run(manifest.storeId, manifest.id, manifestHash, iso(manifest.startedAt), iso(manifest.finishedAt), manifest.status ?? 'unknown');
-      for (const { source, records, observedAt, complete } of staged) {
-        this.db.prepare('INSERT INTO coverage VALUES(?,?,?,?,?,?,?,?,?,?)').run(
-          manifest.storeId, manifest.id, source.source, complete ? 'api-pages-complete' : source.status === 'api-pages-complete' ? 'partial' : source.status ?? 'unknown',
-          source.dateBasis ?? null, source.requestedWindow?.from ?? null, source.requestedWindow?.to ?? null,
-          observedAt, records.length, source.pages.length,
-        );
-        const lastCompleteAt = this.db.prepare('SELECT last_complete_at FROM source_state WHERE store_id=? AND source=?').get(manifest.storeId, source.source)?.last_complete_at;
-        for (const record of records) {
-          // Recheck under the write lock: the monitor may have imported this
-          // order while its individual response was being fetched or staged.
-          if (targetedOrders && this.db.prepare("SELECT 1 FROM entities WHERE store_id=? AND source='orders' AND source_id=?").get(manifest.storeId, record.id)) {
-            skippedExistingOrders++; continue;
-          }
-          this.#observe(manifest, source.source, record, lastCompleteAt);
-          if (targetedOrders) insertedOrders++;
-        }
-        if (complete && (!lastCompleteAt || observedAt >= lastCompleteAt)) {
-          if (source.source === 'fba-inventory') {
-            const seen = new Set(records.map(record => record.id));
-            for (const current of this.db.prepare('SELECT source_id, observed_at FROM entities WHERE store_id=? AND source=?').all(manifest.storeId, source.source)) {
-              if (current.observed_at <= observedAt) this.db.prepare('UPDATE entities SET active=? WHERE store_id=? AND source=? AND source_id=?').run(seen.has(current.source_id) ? 1 : 0, manifest.storeId, source.source, current.source_id);
-            }
-          }
-          this.db.prepare(`INSERT INTO source_state VALUES(?,?,?) ON CONFLICT(store_id,source) DO UPDATE SET last_complete_at=excluded.last_complete_at`).run(manifest.storeId, source.source, observedAt);
-        }
-      }
-      this.db.exec('COMMIT');
-    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
-    return { imported: true, runId: manifest.id, ...(targetedOrders ? { insertedOrders, skippedExistingOrders } : {}) };
-  }
+  async importRun(manifest) { return importRun(this, (...args) => this.#observe(...args), manifest); }
 
-  #observe(manifest, source, record, lastCompleteAt) {
-    const { item, id, pageHash, observedAt, versionHash } = record;
-    let latestItem = item;
-    let payload = JSON.stringify(item);
-    let latestHash = versionHash;
-    this.db.prepare('INSERT OR IGNORE INTO observations VALUES(?,?,?,?,?,?,?,?)')
-      .run(manifest.storeId, source, id, manifest.id, observedAt, pageHash, versionHash, payload);
-    const current = this.db.prepare('SELECT * FROM entities WHERE store_id=? AND source=? AND source_id=?').get(manifest.storeId, source, id);
-    if (current) {
-      if (observedAt > current.last_seen_at) this.db.prepare('UPDATE entities SET last_seen_at=? WHERE store_id=? AND source=? AND source_id=?').run(observedAt, manifest.storeId, source, id);
-      // Do not let an older observation overwrite a newer state. At equal
-      // timestamps a released financial record wins over a deferred snapshot.
-      if (observedAt < current.observed_at || (observedAt === current.observed_at && source === 'transactions' && isReleased(current) && !isReleased(item))) return;
-      // Missing status on an unfiltered response is not evidence that a known
-      // cancellation or pending payment has ended. Preserve its provenance.
-      if (source === 'orders' && !item.status && ['CANCELLED','PENDING','PENDING_AVAILABILITY'].includes(String(current.status ?? '').trim().toUpperCase()) && !item.warnings?.some(warning => warning.code === 'CONFLICTING_STATUS_FILTER')) {
-        const previous = JSON.parse(current.payload_json);
-        latestItem = { ...item, status: previous.status, statusEvidence: previous.statusEvidence };
-        payload = JSON.stringify(latestItem);
-        latestHash = recordHash(latestItem);
-      }
-    }
-    const active = source !== 'fba-inventory' || !lastCompleteAt || observedAt >= lastCompleteAt ? 1 : (current?.active ?? 0);
-    this.db.prepare(`INSERT INTO entities VALUES(?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(store_id,source,source_id) DO UPDATE SET observed_at=excluded.observed_at,
-      last_seen_at=MAX(entities.last_seen_at,excluded.last_seen_at),version_hash=excluded.version_hash,
-      status=excluded.status,active=excluded.active,payload_json=excluded.payload_json`)
-      .run(manifest.storeId, source, id, observedAt, observedAt, latestHash, latestItem.status ?? null, active, payload);
-  }
+  #observe(manifest, source, record, lastCompleteAt) { return observeRecord(this, manifest, source, record, lastCompleteAt); }
 
   #records(source, filters = {}, active = true) {
     const storeId = canonicalStoreSelection(filters.storeId);
@@ -833,50 +499,7 @@ export class Repository {
       costSummary: inventoryCostSummary(items, catalogueCosts, snapshot.hasCompleteSnapshot) });
   }
 
-  #inventorySnapshot(storeId, includeForecast) {
-    const selectedStoreIds = parseStoreSelection(storeId) || this.listStores().map(store => store.storeId);
-    // An exact store/source lookup uses the existing index. An all-store OR
-    // predicate made SQLite scan unrelated financial and order payloads.
-    const stockRows = this.db.prepare("SELECT payload_json FROM entities WHERE store_id=? AND source='fba-inventory' AND active=1");
-    let items = selectedStoreIds.flatMap(id => stockRows.all(id).map(row => JSON.parse(row.payload_json)))
-      .sort((a, b) => String(a.sellerSku).localeCompare(String(b.sellerSku)));
-    const observationDates = [...new Set(items.map(item => item.observedAt).filter(Boolean))].sort();
-    const coverageRows = this.db.prepare(`SELECT store_id AS storeId,run_id AS runId,source,status,date_basis AS dateBasis,
-      from_at AS "from",to_at AS "to",observed_at AS observedAt,records_observed AS recordsObserved,pages_count AS pagesCount
-      FROM coverage WHERE store_id=? AND source IN ('orders','fba-inventory')`);
-    const allCoverage = selectedStoreIds.flatMap(id => coverageRows.all(id)).sort((a,b) => b.observedAt.localeCompare(a.observedAt));
-    const coverage = allCoverage.filter(item => item.source === 'fba-inventory');
-    let forecast = null;
-    if (includeForecast) {
-      // Stream only compact FBA sales fields for stores that actually have stock
-      // records. Full order payloads and other fulfillment channels stay in SQLite.
-      const salesRows = this.db.prepare(`SELECT store_id AS storeId,
-        json_extract(payload_json,'$.createdAt') AS createdAt,json_extract(payload_json,'$.status') AS status,
-        json_extract(payload_json,'$.items') AS items FROM entities
-        WHERE store_id=? AND source='orders' AND active=1 AND json_extract(payload_json,'$.fulfillmentMode')='FBA'`);
-      function* sales() {
-        for (const id of new Set(items.map(item => item.storeId))) {
-          for (const row of salesRows.iterate(id)) yield { storeId: row.storeId, createdAt: row.createdAt, status: row.status, fulfillmentMode: 'FBA', items: JSON.parse(row.items || '[]') };
-        }
-      }
-      const result = inventoryForecast({ items, orders: sales(), coverage: allCoverage });
-      items = result.items; forecast = { generatedAt: result.generatedAt, periods: result.periods };
-    }
-    const storeStates = selectedStoreIds.map(storeId => {
-      const attempts = coverage.filter(source => source.storeId === storeId);
-      const complete = attempts.find(source => source.status === 'api-pages-complete');
-      const usable = attempts.find(source => source.pagesCount > 0);
-      return { storeId, hasCompleteSnapshot: Boolean(complete),
-        state: !usable ? 'missing' : attempts[0].status === 'failed' ? 'stale' : attempts[0].status === 'api-pages-complete' ? 'complete' : 'partial' };
-    });
-    const missingStoreIds = storeStates.filter(store => !store.hasCompleteSnapshot).map(store => store.storeId);
-    const hasCompleteSnapshot = storeStates.length > 0 && !missingStoreIds.length;
-    const state = !storeStates.length || storeStates.every(store => store.state === 'missing') ? 'missing'
-      : missingStoreIds.length ? 'incomplete' : storeStates.some(store => store.state === 'partial') ? 'partial'
-      : storeStates.some(store => store.state === 'stale') ? 'stale' : 'complete';
-    return { items, state, hasCompleteSnapshot, missingStoreIds, coverage, ...(forecast ? { forecast } : {}), dateBasis: 'current-observed-snapshot',
-      observationRange: { from: observationDates[0] ?? null, to: observationDates.at(-1) ?? null }, mixedObservationTimes: observationDates.length > 1 };
-  }
+  #inventorySnapshot(storeId, includeForecast) { return inventorySnapshot(this, storeId, includeForecast); }
 
   #dashboardScope(filters = {}) {
     const statuses = orderStatusFilter(filters.status);

@@ -11,6 +11,22 @@ const deferred = () => {
   return { promise, resolve };
 };
 
+// The dashboard is split into classic scripts that index.html loads in order.
+const indexHtml = () => readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+const appScripts = () => [...indexHtml().matchAll(/<script src="\/([^"]+)" defer><\/script>/g)].map(match => match[1]);
+const appSource = () => appScripts().map(file => readFileSync(new URL(`../public/${file}`, import.meta.url), 'utf8')).join('\n');
+
+test('index.html loads every dashboard script, in order, and each one is served', () => {
+  const scripts = appScripts();
+  assert.equal(scripts.at(-1), 'app.js', 'startup script runs last');
+  assert.ok(scripts.length > 1);
+  const server = readFileSync(new URL('../src/web/server.mjs', import.meta.url), 'utf8');
+  for (const file of scripts) {
+    assert.ok(server.includes(`['/${file}', ['${file}', 'text/javascript; charset=utf-8']]`), `${file} is in the asset allowlist`);
+    new vm.Script(readFileSync(new URL(`../public/${file}`, import.meta.url), 'utf8'), { filename: file });
+  }
+});
+
 test('leaving a screen cancels its in-flight reads, prevents its next page, and preserves edits', async () => {
   const calls = [], pending = deferred();
   const scope = createReadScope((url, options) => {
@@ -113,7 +129,7 @@ test('returned page shows global queue counters and a page footer without claimi
 });
 
 test('the navigation badge reuses recent counts, merges concurrent reads, and switches store without leaking counts', async () => {
-  const source = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  const source = appSource();
   const start = source.indexOf("let alertCountStore = ''"), end = source.indexOf('\nsetInterval(', start);
   let now = 0;
   const calls = [], badge = { setAttribute() {} };
@@ -143,7 +159,7 @@ test('the navigation badge reuses recent counts, merges concurrent reads, and sw
 });
 
 test('filtered alert counters never replace the global badge and a saved alert invalidates its cached global count', async () => {
-  const source = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  const source = appSource();
   const countStart = source.indexOf("let alertCountStore = ''"), countEnd = source.indexOf('\nsetInterval(', countStart);
   const apiStart = source.indexOf('async function api('), apiEnd = source.indexOf('\nfunction params', apiStart);
   const calls = [], badge = { setAttribute() {} }, nextRead = deferred();
