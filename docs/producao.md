@@ -39,9 +39,30 @@ O upstream do login é `http://synthamazon-backend:3000/`. O aplicativo valida a
 
 ## Backups e restauração
 
-`deploy/backup.py` e os arquivos `synthamazon-backup.service` e `.timer` fazem parte da rotina de cópias consistentes do SQLite. Os dados e as credenciais precisam ser preservados separadamente do código. Uma cópia mantida apenas na mesma VPS não protege contra a perda completa do servidor.
+`deploy/backup.py` e os arquivos `synthamazon-backup.service` e `.timer` fazem parte da rotina de cópias consistentes do SQLite. Os dados e as credenciais precisam ser preservados separadamente do código. Uma cópia mantida apenas na mesma VPS não protege contra a perda completa do servidor; por isso existe a cópia externa descrita abaixo.
 
 A rotina fixa uma transação de leitura WAL durante a cópia, permitindo novas gravações sem reiniciar cada lote. Há pausas entre lotes, prazo de 25 minutos, limite de crescimento do WAL e publicação atômica após `quick_check`. Essa verificação estrutural não substitui a auditoria completa dos índices com `integrity_check`, obrigatória antes de uma restauração. O serviço limita a CPU a 20% de um núcleo, usa prioridade baixa e interrompe execuções após 30 minutos. Falhas preservam as sete cópias completas anteriores. Ao atualizar a rotina, instale também a unidade do serviço e recarregue o systemd.
+
+### Cópia fora da VPS
+
+`deploy/offsite.py`, com `synthamazon-offsite.service` e `.timer`, envia todo dia às 07:15 UTC a cópia local mais recente para um repositório [restic](https://restic.net/) fora da VPS. O restic criptografa no próprio servidor antes do envio, aproveita blocos já enviados e mantém 14 cópias diárias, 8 semanais e 12 mensais. A rotina espera o backup local terminar, só lê `backups/` e `secrets/`, e depois do envio executa `restic check`. Uma cópia local com mais de 36 horas ainda é enviada, mas o serviço termina com falha para chamar atenção.
+
+Configuração inicial na VPS (o destino sugerido é um bucket privado no Backblaze B2; qualquer destino aceito pelo restic serve):
+
+```sh
+apt install restic
+head -c 32 /dev/urandom | base64 > /docker/synthamazon/secrets/offsite-password
+cp deploy/offsite.env.example /docker/synthamazon/secrets/offsite.env   # preencha bucket e chave
+chmod 600 /docker/synthamazon/secrets/offsite-password /docker/synthamazon/secrets/offsite.env
+set -a; . /docker/synthamazon/secrets/offsite.env; set +a; restic init
+cp deploy/synthamazon-offsite.service deploy/synthamazon-offsite.timer /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now synthamazon-offsite.timer
+systemctl start synthamazon-offsite.service && journalctl -u synthamazon-offsite -n 20
+```
+
+**Guarde a senha de `secrets/offsite-password` e a chave do bucket fora da VPS**, por exemplo num gerenciador de senhas. Sem a senha a cópia externa não pode ser lida. Use uma chave de aplicação restrita a esse bucket.
+
+Para recuperar de outra máquina: carregue as mesmas variáveis, rode `restic snapshots` e `restic restore latest --target /tmp/restauracao`, e siga as etapas de restauração abaixo com o arquivo recuperado.
 
 Para restaurar o SQLite, pare todos os escritores, preserve uma cópia consistente do estado atual, valide `PRAGMA integrity_check` na cópia escolhida e só então substitua a base. Trate WAL/SHM com os escritores parados e confira permissões antes de reiniciar. Não restaure uma base antiga sobre anotações recentes sem reconciliação.
 
